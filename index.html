@@ -170,7 +170,7 @@ const XROOM=(XQ.get('room')||'midnight').replace(/[^0-9A-Za-z_-]/g,'').slice(0,4
 const H=810;
 const W=CROSS?Math.round(clamp(Number(XQ.get('w'))||3400,1640,4200)):Math.round(clamp((innerWidth/innerHeight)*955-18,1640,3520));
 const K=92,R=24.2,C=32,MC=56,CC=66,head=W*.235,foot=W*.728;
-const cross=CROSS?{side:SIDE,host:IS_HOST,room:XROOM,top:40,padTop:8,bottom:6,zoom:1,dy:0,layout:null,layoutKey:'',peerGeom:null,seq:0,lastPeer:0,lastSeq:-1,lastSend:0,conn:'wait',bc:null,ws:null,lastGeom:'',statePending:false,peerState:false,lastHello:0,localPointer:null,msgSeq:0,inputSeq:0,lastPing:0,prevPhase:'',sid:Math.random().toString(36).slice(2,10),peerSid:''}:null;
+const cross=CROSS?{side:SIDE,host:IS_HOST,room:XROOM,top:40,padTop:8,bottom:6,zoom:1,dy:0,layout:null,layoutKey:'',peerGeom:null,seq:0,lastPeer:0,lastSeq:-1,lastSend:0,conn:'wait',bc:null,ws:null,lastGeom:'',statePending:false,peerState:false,lastHello:0,localPointer:null,msgSeq:0,inputSeq:0,lastPing:0,prevPhase:'',sid:Math.random().toString(36).slice(2,10),peerSid:'',mqttUrl:XQ.get('mqtt')||'wss://broker.emqx.io:8084/mqtt',mqttEnabled:XQ.get('mqtt')!=='off',mqtt:null,mqttTopic:'midnight-billiards/cross/v1/'+XROOM,bcWaitSince:0,fallbackDone:false}:null;
 if(CROSS){
  document.body.dataset.cross=SIDE;
  try{
@@ -835,6 +835,8 @@ function crossSend(msg){
   if(cross.ws&&cross.ws.readyState===1){try{cross.ws.send(JSON.stringify(packet))}catch(_){}}
  }else if(cross.transport==='storage'){
   try{localStorage.setItem('mb-cross-msg-'+XROOM,JSON.stringify(packet))}catch(_){}
+ }else if(cross.transport==='mqtt'){
+  if(cross.mqtt&&cross.mqtt.ready)mqttPublish(cross.mqttTopic,JSON.stringify(packet));
  }
 }
 function crossPackBalls(){
@@ -844,7 +846,7 @@ function crossSendState(force=false){
  if(!CROSS||!cross.host)return;
  if(!cross.peerState&&!force)return;
  const now=performance.now();
- const interval=(phase==='motion'||phase==='wind')?33:55;
+ const interval=cross.transport==='mqtt'?((phase==='motion'||phase==='wind')?50:60):((phase==='motion'||phase==='wind')?33:55);
  if(!force&&now-cross.lastSend<interval)return;
  cross.lastSend=now;cross.statePending=false;
  crossSend({type:'state',seq:++cross.seq,t:now,phase,angle,power,player,group,hand,duo,elapsed,started,
@@ -932,10 +934,99 @@ function crossConnectWS(url){
  ws.onopen=()=>{cross.conn='ws';crossSendHello();crossSendGeom(true);crossUpdateInfo()};
  ws.onmessage=e=>{try{crossOnMessage(JSON.parse(e.data))}catch(_){}};
  ws.onerror=()=>{};
- ws.onclose=()=>{cross.conn='wait';cross.peerState=false;crossUpdateInfo();setTimeout(()=>{if(CROSS)crossConnectWS(url)},1400)};
+ ws.onclose=()=>{cross.conn='wait';cross.peerState=false;crossUpdateInfo();if(cross.transport==='ws')setTimeout(()=>{if(CROSS&&cross.transport==='ws')crossConnectWS(url)},1400)};
+}
+// 公网 MQTT over WebSocket：给不同浏览器兜底，不需要在车机上跑服务。
+function mqttU16(n){return [(n>>8)&255,n&255]}
+function mqttPacket(header,body){return new Uint8Array([header,...mqttEncodeLen(body.length),...body])}
+function mqttEncodeLen(n){const a=[];do{let d=n%128;n=Math.floor(n/128);if(n>0)d|=128;a.push(d)}while(n>0);return a}
+function mqttTopicBytes(t){return [...new TextEncoder().encode(t)]}
+function mqttConnectPacket(){
+ const id='mb-'+SIDE+'-'+Math.random().toString(36).slice(2,10);
+ const b=[0,4,...new TextEncoder().encode('MQTT'),4,2,0,30,...mqttU16(id.length),...new TextEncoder().encode(id)];
+ return mqttPacket(0x10,b);
+}
+function mqttSubscribePacket(topic){
+ const t=mqttTopicBytes(topic);
+ return mqttPacket(0x82,[...mqttU16(1),...mqttU16(t.length),...t,0]);
+}
+function mqttPublish(topic,text){
+ if(!cross.mqtt||!cross.mqtt.ws||cross.mqtt.ws.readyState!==1||!cross.mqtt.ready)return;
+ const t=mqttTopicBytes(topic),p=[...new TextEncoder().encode(text)];
+ try{cross.mqtt.ws.send(mqttPacket(0x30,[...mqttU16(t.length),...t,...p]))}catch(_){}
+}
+function mqttParse(buf){
+ let i=0;
+ while(i<buf.length){
+  const header=buf[i++],type=header>>4,qos=(header>>1)&3;
+  let mult=1,len=0,byte=0;
+  do{byte=buf[i++];len+=(byte&127)*mult;mult*=128}while(byte&128&&i<buf.length);
+  if(i+len>buf.length)break;
+  const body=buf.subarray(i,i+len);i+=len;
+  if(type===2){ // CONNACK
+   if(body[1]===0)cross.mqtt&&cross.mqtt.ws&&cross.mqtt.ws.send(mqttSubscribePacket(cross.mqttTopic));
+   else{try{cross.mqtt.ws.close()}catch(_){}}
+  }else if(type===9){ // SUBACK
+   if(cross.mqtt){
+    cross.mqtt.ready=true;cross.peerState=false;cross.lastSeq=-1;cross.peerSid='';cross.lastGeom='';
+    crossSendHello();crossSendGeom(true);crossUpdateInfo();
+   }
+  }else if(type===3){ // PUBLISH
+   let off=0;const tlen=(body[off]<<8)|body[off+1];off+=2;
+   const topic=new TextDecoder().decode(body.subarray(off,off+tlen));off+=tlen;
+   if(qos>0)off+=2;
+   if(topic!==cross.mqttTopic)continue;
+   try{crossOnMessage(JSON.parse(new TextDecoder().decode(body.subarray(off))))}catch(_){}
+  }
+ }
+}
+function mqttConnect(){
+ if(!CROSS||cross.transport!=='mqtt'||!cross.mqttEnabled)return;
+ let ws;
+ try{ws=new WebSocket(cross.mqttUrl,'mqtt')}catch(_){cross.mqtt&&cross.mqtt.scheduleReconnect();return}
+ cross.mqtt.ws=ws;cross.mqtt.ready=false;ws.binaryType='arraybuffer';
+ ws.onopen=()=>{
+  if(cross.mqtt.ws!==ws)return;
+  try{ws.send(mqttConnectPacket())}catch(_){}
+  cross.mqtt.pingTimer=setInterval(()=>{if(cross.mqtt&&cross.mqtt.ws===ws&&ws.readyState===1){try{ws.send(new Uint8Array([0xC0,0]))}catch(_){}}},20000);
+ };
+ ws.onmessage=e=>{
+  if(cross.mqtt&&cross.mqtt.ws!==ws)return;
+  if(e.data instanceof ArrayBuffer)mqttParse(new Uint8Array(e.data));
+  else if(e.data instanceof Blob)e.data.arrayBuffer().then(d=>{if(cross.mqtt&&cross.mqtt.ws===ws)mqttParse(new Uint8Array(d))});
+ };
+ ws.onerror=()=>{};
+ ws.onclose=()=>{
+  if(cross.mqtt&&cross.mqtt.ws!==ws)return;
+  if(cross.mqtt){
+   cross.mqtt.ws=null;cross.mqtt.ready=false;
+   if(cross.mqtt.pingTimer){clearInterval(cross.mqtt.pingTimer);cross.mqtt.pingTimer=0}
+   cross.peerState=false;crossUpdateInfo();
+   cross.mqtt.scheduleReconnect();
+  }
+ };
+}
+function crossStartMqtt(){
+ if(!CROSS||cross.fallbackDone||!cross.mqttEnabled||cross.transport==='mqtt')return;
+ cross.fallbackDone=true;
+ if(cross.bc){try{cross.bc.onmessage=null;cross.bc.close()}catch(_){}cross.bc=null}
+ if(cross.ws){try{cross.ws.onclose=null;cross.ws.onerror=null;cross.ws.close()}catch(_){}cross.ws=null}
+ crossSetTransport('mqtt','公网中转');
+ cross.peerState=false;cross.peerSid='';cross.lastSeq=-1;cross.peerGeom=null;cross.lastGeom='';cross.statePending=true;
+ if(!cross.mqtt)cross.mqtt={ws:null,ready:false,pingTimer:0,reconnectTimer:0};
+ cross.mqtt.scheduleReconnect=function(){
+  if(cross.mqtt.reconnectTimer)return;
+  cross.mqtt.reconnectTimer=setTimeout(()=>{cross.mqtt.reconnectTimer=0;if(CROSS&&cross.transport==='mqtt')mqttConnect()},1800);
+ };
+ mqttConnect();
 }
 function crossSetupNet(){
  if(!CROSS)return;
+ if(!cross.mqtt)cross.mqtt={ws:null,ready:false,pingTimer:0,reconnectTimer:0};
+ cross.mqtt.scheduleReconnect=function(){
+  if(cross.mqtt.reconnectTimer)return;
+  cross.mqtt.reconnectTimer=setTimeout(()=>{cross.mqtt.reconnectTimer=0;if(CROSS&&cross.transport==='mqtt')mqttConnect()},1800);
+ };
  let wsUrl=XQ.get('ws');
  // 用内置 relay 提供页面时（默认 8787 端口）自动连同一个端口的 WebSocket。
  if(!wsUrl&&location.port==='8787')wsUrl=(location.protocol==='https:'?'wss://':'ws://')+location.host;
@@ -968,13 +1059,18 @@ function crossTick(now){
  if(cross.peerState&&now-cross.lastPeer>3500){
   cross.peerState=false;crossUpdateInfo();
  }
+ if(cross.peerState)cross.bcWaitSince=0;
+ else if(!cross.bcWaitSince)cross.bcWaitSince=now;
+ if(!cross.peerState&&!cross.fallbackDone&&cross.mqttEnabled&&['bc','storage','ws'].includes(cross.transport)&&now-cross.bcWaitSince>2200){
+  crossStartMqtt();
+ }
  if(cross.host&&cross.peerState&&(cross.statePending||dirty||phase==='motion'||phase==='wind'))crossSendState(false);
 }
 function crossUpdateInfo(){
  if(!CROSS)return;
  const el=$('crossInfo');if(!el)return;
  el.hidden=false;
- const kind=cross.transport==='ws'?'局域网/服务':cross.transport==='bc'?'同浏览器':'本机存储';
+ const kind=cross.transport==='ws'?'局域网/服务':cross.transport==='bc'?'同浏览器':cross.transport==='mqtt'?(cross.mqtt&&cross.mqtt.ready?'公网中转':'连接公网中转…'):'本机存储';
  if(cross.peerState){
   el.textContent=(cross.host?'中控 · 已连接副驾':'副驾 · 已连接中控')+' · '+kind;
  }else{
