@@ -170,7 +170,7 @@ const XROOM=(XQ.get('room')||'midnight').replace(/[^0-9A-Za-z_-]/g,'').slice(0,4
 const H=810;
 const W=CROSS?Math.round(clamp(Number(XQ.get('w'))||3400,1640,4200)):Math.round(clamp((innerWidth/innerHeight)*955-18,1640,3520));
 const K=92,R=24.2,C=32,MC=56,CC=66,head=W*.235,foot=W*.728;
-const cross=CROSS?{side:SIDE,host:IS_HOST,room:XROOM,top:40,padTop:8,bottom:6,zoom:1,dy:0,layout:null,layoutKey:'',peerGeom:null,seq:0,lastPeer:0,lastSeq:-1,lastSend:0,conn:'wait',bc:null,ws:null,lastGeom:'',statePending:false,peerState:false,lastHello:0,localPointer:null,msgSeq:0,inputSeq:0,lastPing:0,prevPhase:'',sid:Math.random().toString(36).slice(2,10),peerSid:'',mqttUrl:XQ.get('mqtt')||'wss://broker.emqx.io:8084/mqtt',mqttEnabled:XQ.get('mqtt')!=='off',mqtt:null,mqttTopic:'midnight-billiards/cross/v1/'+XROOM,bcWaitSince:0,fallbackDone:false}:null;
+const cross=CROSS?{side:SIDE,host:IS_HOST,room:XROOM,top:40,padTop:8,bottom:6,zoom:1,dy:0,layout:null,layoutKey:'',peerGeom:null,seq:0,lastPeer:0,lastSeq:-1,lastSend:0,conn:'wait',bc:null,ws:null,lastGeom:'',statePending:false,peerState:false,lastHello:0,localPointer:null,msgSeq:0,inputSeq:0,lastPing:0,prevPhase:'',sid:Math.random().toString(36).slice(2,10),peerSid:'',mqttUrl:XQ.get('mqtt')||'wss://broker.emqx.io:8084/mqtt',mqttEnabled:XQ.get('mqtt')!=='off',mqtt:null,mqttTopic:'midnight-billiards/cross/v1/'+XROOM,bcWaitSince:0,fallbackDone:false,rtc:null}:null;
 if(CROSS){
  document.body.dataset.cross=SIDE;
  try{
@@ -837,6 +837,10 @@ function crossSend(msg){
   try{localStorage.setItem('mb-cross-msg-'+XROOM,JSON.stringify(packet))}catch(_){}
  }else if(cross.transport==='mqtt'){
   if(cross.mqtt&&cross.mqtt.ready)mqttPublish(cross.mqttTopic,JSON.stringify(packet));
+ }else if(cross.transport==='rtc'){
+  const dc=cross.rtc&&cross.rtc.dc;
+  if(dc&&dc.readyState==='open'){try{dc.send(JSON.stringify(packet))}catch(_){rtcFallback()}}
+  else if(cross.mqtt&&cross.mqtt.ready)mqttPublish(cross.mqttTopic,JSON.stringify(packet));
  }
 }
 function crossPackBalls(){
@@ -846,7 +850,7 @@ function crossSendState(force=false){
  if(!CROSS||!cross.host)return;
  if(!cross.peerState&&!force)return;
  const now=performance.now();
- const interval=cross.transport==='mqtt'?((phase==='motion'||phase==='wind')?50:60):((phase==='motion'||phase==='wind')?33:55);
+ const interval=cross.transport==='mqtt'?((phase==='motion'||phase==='wind')?50:60):16;
  if(!force&&now-cross.lastSend<interval)return;
  cross.lastSend=now;cross.statePending=false;
  crossSend({type:'state',seq:++cross.seq,t:now,phase,angle,power,player,group,hand,duo,elapsed,started,
@@ -879,6 +883,7 @@ function crossApplyState(s){
 function crossOnMessage(msg){
  if(!CROSS||!msg||msg.from===SIDE||msg.room!==XROOM)return;
  cross.lastPeer=performance.now();
+ if(msg.type&&msg.type.indexOf('rtc-')===0){rtcOnMessage(msg);return}
  if(msg.type==='input'){
   if(cross.host)crossHandleInput(msg);
   return;
@@ -1014,14 +1019,96 @@ function crossStartMqtt(){
  crossSetTransport('mqtt','公网中转');
  cross.peerState=false;cross.peerSid='';cross.lastSeq=-1;cross.peerGeom=null;cross.lastGeom='';cross.statePending=true;
  if(!cross.mqtt)cross.mqtt={ws:null,ready:false,pingTimer:0,reconnectTimer:0};
+ if(!cross.rtc)cross.rtc={pc:null,dc:null,active:false,lastAttempt:0,pendingCandidates:[]};
  cross.mqtt.scheduleReconnect=function(){
   if(cross.mqtt.reconnectTimer)return;
   cross.mqtt.reconnectTimer=setTimeout(()=>{cross.mqtt.reconnectTimer=0;if(CROSS&&cross.transport==='mqtt')mqttConnect()},1800);
  };
  mqttConnect();
 }
+// WebRTC：先用 MQTT 交换一次信令，随后球局数据走本地数据通道。
+function rtcSupported(){return typeof RTCPeerConnection!=='undefined'||typeof webkitRTCPeerConnection!=='undefined'}
+function rtcCleanup(){
+ if(!cross.rtc)return;
+ if(cross.rtc.dc){try{cross.rtc.dc.onopen=cross.rtc.dc.onclose=cross.rtc.dc.onmessage=null;cross.rtc.dc.close()}catch(_){}}
+ if(cross.rtc.pc){try{cross.rtc.pc.onicecandidate=cross.rtc.pc.onconnectionstatechange=cross.rtc.pc.ondatachannel=null;cross.rtc.pc.close()}catch(_){}}
+ cross.rtc.dc=null;cross.rtc.pc=null;cross.rtc.active=false;cross.rtc.pendingCandidates=[];
+}
+function rtcFallback(){
+ if(!cross.rtc)return;
+ const wasRtc=cross.transport==='rtc';
+ rtcCleanup();
+ if(wasRtc){crossSetTransport('mqtt','公网中转');cross.lastSeq=-1;cross.peerSid='';cross.statePending=true;crossUpdateInfo()}
+}
+function rtcSignal(msg){
+ if(!CROSS||!cross.mqtt||!cross.mqtt.ready)return;
+ const packet={...msg,from:SIDE,room:XROOM,_n:++cross.msgSeq,sid:cross.sid};
+ mqttPublish(cross.mqttTopic,JSON.stringify(packet));
+}
+function rtcAddCandidate(cand){
+ const r=cross.rtc;if(!r||!cand)return;
+ if(!r.pc||!r.pc.remoteDescription||!r.pc.remoteDescription.type){r.pendingCandidates.push(cand);return}
+ try{r.pc.addIceCandidate(cand).catch(()=>{})}catch(_){}
+}
+function rtcFlushCandidates(){
+ const r=cross.rtc;if(!r||!r.pc||!r.pc.remoteDescription||!r.pc.remoteDescription.type)return;
+ const list=r.pendingCandidates;r.pendingCandidates=[];
+ for(const c of list){try{r.pc.addIceCandidate(c).catch(()=>{})}catch(_){}}
+}
+function rtcActivate(pc,dc){
+ if(!cross.rtc||cross.rtc.pc!==pc||cross.transport==='rtc')return;
+ cross.rtc.active=true;cross.rtc.dc=dc;cross.peerState=true;cross.lastPeer=performance.now();
+ crossSetTransport('rtc','本地直连');cross.lastSeq=-1;cross.peerSid='';cross.statePending=true;
+ crossSendHello();crossSendGeom(true);
+ if(cross.host)crossSendState(true);
+ crossUpdateInfo();
+}
+function rtcSetupDataChannel(dc,pc){
+ cross.rtc.dc=dc;
+ dc.onopen=()=>{if(cross.rtc&&cross.rtc.pc===pc)rtcActivate(pc,dc)};
+ dc.onclose=()=>{if(cross.rtc&&cross.rtc.dc===dc&&cross.transport==='rtc')rtcFallback()};
+ dc.onerror=()=>{};
+ dc.onmessage=e=>{if(cross.rtc&&cross.rtc.dc===dc){try{crossOnMessage(JSON.parse(typeof e.data==='string'?e.data:''))}catch(_){}}};
+}
+function rtcStart(){
+ if(!CROSS||!rtcSupported()||!cross.host||!cross.peerState||cross.transport!=='mqtt'||!cross.mqtt||!cross.mqtt.ready)return;
+ if(cross.rtc&&cross.rtc.pc)return;
+ const RTC=window.RTCPeerConnection||window.webkitRTCPeerConnection;
+ let pc;
+ try{pc=new RTC({iceServers:[]})}catch(_){return}
+ if(!cross.rtc)cross.rtc={};
+ cross.rtc.pc=pc;cross.rtc.lastAttempt=performance.now();cross.rtc.pendingCandidates=[];
+ pc.onicecandidate=e=>{if(e.candidate)rtcSignal({type:'rtc-ice',candidate:e.candidate.toJSON?e.candidate.toJSON():e.candidate})};
+ pc.onconnectionstatechange=()=>{if(!cross.rtc||cross.rtc.pc!==pc)return;if(pc.connectionState==='failed'||pc.connectionState==='closed')rtcFallback();if(pc.connectionState==='disconnected'&&cross.transport==='rtc'){setTimeout(()=>{if(cross.rtc&&cross.rtc.pc===pc&&pc.connectionState!=='connected')rtcFallback()},2500)}};
+ pc.ondatachannel=e=>rtcSetupDataChannel(e.channel,pc);
+ let dc;try{dc=pc.createDataChannel('midnight-game',{ordered:true})}catch(_){pc.close();cross.rtc.pc=null;return}
+ rtcSetupDataChannel(dc,pc);
+ pc.createOffer().then(off=>pc.setLocalDescription(off)).then(()=>{rtcSignal({type:'rtc-offer',sdp:pc.localDescription})}).catch(()=>{rtcFallback()});
+}
+function rtcOnMessage(msg){
+ if(!CROSS)return;
+ if(msg.type==='rtc-offer'){
+  if(!rtcSupported())return;
+  const RTC=window.RTCPeerConnection||window.webkitRTCPeerConnection;
+  if(!cross.rtc)cross.rtc={pc:null,dc:null,active:false,lastAttempt:0,pendingCandidates:[]};
+  if(cross.transport==='rtc')rtcFallback();else rtcCleanup();
+  let pc;try{pc=new RTC({iceServers:[]})}catch(_){return}
+  cross.rtc.pc=pc;cross.rtc.pendingCandidates=[];cross.rtc.active=false;
+  pc.onicecandidate=e=>{if(e.candidate)rtcSignal({type:'rtc-ice',candidate:e.candidate.toJSON?e.candidate.toJSON():e.candidate})};
+  pc.onconnectionstatechange=()=>{if(!cross.rtc||cross.rtc.pc!==pc)return;if(pc.connectionState==='failed'||pc.connectionState==='closed')rtcFallback();if(pc.connectionState==='disconnected'&&cross.transport==='rtc'){setTimeout(()=>{if(cross.rtc&&cross.rtc.pc===pc&&pc.connectionState!=='connected')rtcFallback()},2500)}};
+  pc.ondatachannel=e=>rtcSetupDataChannel(e.channel,pc);
+  const offer=new RTCSessionDescription(msg.sdp);
+  pc.setRemoteDescription(offer).then(()=>{rtcFlushCandidates();return pc.createAnswer()}).then(ans=>pc.setLocalDescription(ans)).then(()=>{rtcSignal({type:'rtc-answer',sdp:pc.localDescription})}).catch(()=>{rtcFallback()});
+ }else if(msg.type==='rtc-answer'){
+  const r=cross.rtc;if(!r||!r.pc)return;
+  try{r.pc.setRemoteDescription(new RTCSessionDescription(msg.sdp)).then(()=>rtcFlushCandidates()).catch(()=>{})}catch(_){}
+ }else if(msg.type==='rtc-ice'){
+  rtcAddCandidate(msg.candidate);
+ }
+}
 function crossSetupNet(){
  if(!CROSS)return;
+ if(!cross.rtc)cross.rtc={pc:null,dc:null,active:false,lastAttempt:0,pendingCandidates:[]};
  if(!cross.mqtt)cross.mqtt={ws:null,ready:false,pingTimer:0,reconnectTimer:0};
  cross.mqtt.scheduleReconnect=function(){
   if(cross.mqtt.reconnectTimer)return;
@@ -1065,12 +1152,13 @@ function crossTick(now){
   crossStartMqtt();
  }
  if(cross.host&&cross.peerState&&(cross.statePending||dirty||phase==='motion'||phase==='wind'))crossSendState(false);
+ if(cross.host&&cross.transport==='mqtt'&&cross.peerState&&cross.mqtt&&cross.mqtt.ready&&rtcSupported()&&(!cross.rtc||(!cross.rtc.pc&&now-(cross.rtc.lastAttempt||0)>5000)))rtcStart();
 }
 function crossUpdateInfo(){
  if(!CROSS)return;
  const el=$('crossInfo');if(!el)return;
  el.hidden=false;
- const kind=cross.transport==='ws'?'局域网/服务':cross.transport==='bc'?'同浏览器':cross.transport==='mqtt'?(cross.mqtt&&cross.mqtt.ready?'公网中转':'连接公网中转…'):'本机存储';
+ const kind=cross.transport==='rtc'?'本地直连':cross.transport==='ws'?'局域网/服务':cross.transport==='bc'?'同浏览器':cross.transport==='mqtt'?(cross.mqtt&&cross.mqtt.ready?'公网中转':'连接公网中转…'):'本机存储';
  if(cross.peerState){
   el.textContent=(cross.host?'中控 · 已连接副驾':'副驾 · 已连接中控')+' · '+kind;
  }else{
