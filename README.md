@@ -4,53 +4,38 @@
 
 ![两屏拼接效果](preview.jpg)
 
-
-## 在线地址
-
-已部署到 GitHub Pages：
-
-- 中控屏（左屏）：`https://libkup.github.io/midnight-billiards/?cross=left&room=car1`
-- 副驾屏（右屏）：`https://libkup.github.io/midnight-billiards/?cross=right&room=car1`
-
-普通单屏版：`https://libkup.github.io/midnight-billiards/`
-
 ## 怎么用（最快）
 
-两块屏都打开 **同一份 index.html**（同一个地址、同一个浏览器、同一个 room）。
+两块屏都打开同一份网页，`room` 相同即可：
 
-- 左屏 / 中控屏（主机）：
-  `index.html?cross=left&room=car1`
-- 右屏 / 副驾屏（从机）：
-  `index.html?cross=right&room=car1`
+- 中控屏（左屏，主机）：
+  `https://libkup.github.io/midnight-billiards/?cross=left&room=car1`
+- 副驾屏（右屏，从机）：
+  `https://libkup.github.io/midnight-billiards/?cross=right&room=car1`
 
-`room` 随便起一个，但两边必须相同；建议固定一个，例如 `car1`。
+`room` 随便起一个，但两边必须一致；建议用唯一一点的，例如 `car1-8f3a`，减少和公网其他人撞房间。
 
-如果放到 GitHub Pages，就是：
+如果两个屏用的是**同一个浏览器**，页面会走浏览器本地的 BroadcastChannel，速度最快。
+如果两个屏是**不同浏览器 App**，页面约 2 秒后会自动切到公网 MQTT over WebSocket 中转（`wss://broker.emqx.io:8084/mqtt`），不需要在车机上跑任何服务。底部状态会显示“公网中转”。
 
-- `https://dafeilaoshi666.github.io/midnight-billiards/?cross=left&room=car1`
-- `https://dafeilaoshi666.github.io/midnight-billiards/?cross=right&room=car1`
+公网中转只发送球局状态、触屏坐标和设置，不发送账号/密码；房间名就是 topic 的一部分。若想完全关闭公网中转，在两边 URL 都加 `&mqtt=off`。也可以两边都加 `&mqtt=wss://你自己支持 WebSocket 的 MQTT 地址`。
 
-注意：两个网址必须用**同一个浏览器**打开，才能通过 BroadcastChannel 直接通信（同浏览器里的两个窗口/标签页即可）；如果两个屏用的是两个不同的浏览器 App，请看下面的“不同浏览器”。
+## 可选：局域网 relay
 
-## 两个浏览器也能联机（可选 relay）
+本目录里的 `relay.mjs` 是另一个可选方案，适合车机和一台手机/电脑在同一 Wi-Fi 下、不想走公网的情况。
 
-本目录里的 `relay.mjs` 是一个很小的 HTTP + WebSocket 服务，跑在手机、电脑或任意能访问到的设备上即可。
-
-1. 在 `midnight-cross` 目录执行（目录里已经带好依赖）：
+1. 在 `midnight-cross` 目录执行：
    ```
    npm start
    ```
    终端会显示 `http://<本机IP>:8787/`。
-2. 让车机和这台设备在同一个 Wi-Fi / 手机热点下。
-3. 两块屏分别打开：
+2. 两块屏分别打开：
    - `http://<本机IP>:8787/?cross=left&room=car1`
    - `http://<本机IP>:8787/?cross=right&room=car1`
 
-用 8787 端口打开时页面会自动连同一个端口的 WebSocket；如果你把 relay 放在别的端口，也可以手动加参数：
+用 8787 端口打开时会自动连同一个端口的 WebSocket；其他端口可加 `&ws=ws://<本机IP>:<端口>`。
 
-`...&ws=ws://<本机IP>:<端口>`
-
-注意：`ws://` 只能用于 HTTP 页面；如果页面是 HTTPS（例如 GitHub Pages），浏览器会拦截普通 `ws://`，那时需要 `wss://` 的反向代理或改成同浏览器方式。
+注意：`ws://` 只能用于 HTTP 页面；GitHub Pages 是 HTTPS，浏览器会拦截普通 `ws://`，所以公网部署不要用这个 relay 参数，直接用上面的自动 MQTT 公网中转。
 
 ## 校准
 
@@ -65,7 +50,7 @@
 ## 操作
 
 - 原版手势都保留：拖动瞄准，沿球杆后拉、松手出杆。
-- 双屏模式下每块屏右下角多了一个“按住出杆”：按住蓄力，松开击球。**两块屏都能按**，所以即使白球在另一边也可以从自己这边出杆。
+- 双屏模式下每块屏外侧下方多了一个“按住出杆”（中控左下，副驾右下）：按住蓄力，松开击球。**两块屏都能按**，所以即使白球在另一边也可以从自己这边出杆。
 - 在任意一块屏上拖动都可以修改瞄准方向。
 - 如果不想用按钮，在原版手势下也可以按住两屏连起来的瞄准线往后拉，松手出杆。
 - 重新摆球按钮两块屏都能点，以主机为准。
